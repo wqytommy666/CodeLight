@@ -1,5 +1,6 @@
 'use strict';
 
+const { deviceId, address, freePort } = require('./lamps');
 const { PROVIDERS, normalizeProviderId } = require('./providers');
 
 const DEFAULT_NOTIFICATIONS = Object.freeze({ enabled: true, success: true, attention: true, error: true });
@@ -29,16 +30,18 @@ function normalizeProvider(provider, index = 0) {
 }
 
 function normalizeDevice(device, index = 0) {
-  const id = String(device?.id || '').trim();
+  const id = deviceId(device?.id);
+  const hardwareId = address(device?.hardwareId);
   const sources = Array.isArray(device?.sources) && device.sources.length
     ? [...new Set(device.sources.map((source) => source === '*' ? '*' : normalizeProviderId(source)))]
     : ['*'];
   const ordinal = index < 26 ? String.fromCharCode(65 + index) : String(index + 1);
-  const bluetoothCode = id.replace(/[^a-z0-9]/gi, '').slice(0, 4).toUpperCase() || String(index + 1).padStart(2, '0');
+  const bluetoothCode = hardwareId.slice(-4) || id.replace(/[^a-z0-9]/gi, '').slice(0, 4).toUpperCase() || String(index + 1).padStart(2, '0');
   const requestedName = String(device?.name || '').trim();
   const genericName = !requestedName || /^JTX-RGB(?:\s+[A-Z0-9]+)?$/i.test(requestedName);
   return {
     id,
+    ...(hardwareId ? { hardwareId } : {}),
     name: (genericName ? `状态灯 ${ordinal} · ${bluetoothCode}` : requestedName).slice(0, 48),
     port: Number.isInteger(Number(device?.port)) ? Math.max(48733, Math.min(48832, Number(device.port))) : 48733 + index,
     enabled: device?.enabled !== false,
@@ -47,13 +50,26 @@ function normalizeDevice(device, index = 0) {
 }
 
 function normalizeSettings(input = {}, primaryId = '') {
-  const devices = Array.isArray(input.devices) ? input.devices.map(normalizeDevice).filter((device) => device.id) : [];
-  if (!devices.length && primaryId) devices.push(normalizeDevice({ id: primaryId, port: 48733, sources: ['*'] }));
+  const records = Array.isArray(input.devices) ? input.devices : primaryId ? [{ id: primaryId }] : [];
+  const devices = [];
   const usedPorts = new Set();
-  devices.forEach((device, index) => {
-    if (usedPorts.has(device.port)) device.port = 48733 + index;
+  const reserved = new Set(records.map(d => Number(d?.port)).filter(Number.isInteger));
+  for (const record of records) {
+    const device = normalizeDevice(record, devices.length);
+    if (!device.id) continue;
+    const existing = devices.find(d => d.id === device.id || (device.hardwareId && d.hardwareId === device.hardwareId));
+    if (existing) {
+      if (!existing.hardwareId && device.hardwareId) existing.hardwareId = device.hardwareId;
+      existing.sources = [...new Set([...existing.sources, ...device.sources])];
+      existing.enabled ||= device.enabled;
+      continue;
+    }
+    if (usedPorts.has(device.port) || (!record?.port && reserved.has(device.port))) {
+      device.port = freePort(new Set([...reserved, ...usedPorts]));
+    }
     usedPorts.add(device.port);
-  });
+    devices.push(device);
+  }
   const notifications = { ...DEFAULT_NOTIFICATIONS, ...(input.notifications || {}) };
   for (const key of Object.keys(DEFAULT_NOTIFICATIONS)) notifications[key] = notifications[key] !== false;
   const providerInput = Array.isArray(input.providers) ? input.providers : PROVIDERS;

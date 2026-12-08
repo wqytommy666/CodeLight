@@ -49,6 +49,8 @@ def routing_ports(source: str = "codex") -> list[int]:
             if provider is not None and provider.get("enabled") is False:
                 return []
         devices = data.get("devices", []) if isinstance(data, dict) else []
+        if isinstance(data, dict) and data.get("devices") == []:
+            return []
         if not devices:
             return [PORT]
         ports: list[int] = []

@@ -324,6 +324,15 @@ class AgentLightHookTests(unittest.TestCase):
         self.assertFalse(any(command.endswith(" force") for command in commands))
         self.assertEqual(logged.call_count, 1)
 
+    def test_empty_fleet_does_not_send_events_to_a_trial_lamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = pathlib.Path(tmp) / "config.json"
+            config.write_text('{"devices":[]}', encoding="utf-8")
+            with patch.object(agent_light, "load_config", return_value={"devices": []}), \
+                 patch.object(status_watch, "CONFIG_PATH", config):
+                self.assertEqual(agent_light.routing_targets("codex"), [])
+                self.assertEqual(status_watch.routing_ports("codex"), [])
+
     def test_disabled_provider_has_no_physical_routes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = pathlib.Path(directory) / "config.json"

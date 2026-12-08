@@ -44,7 +44,8 @@
   let connectionInitialized = false;
   let connectionWasReady = false;
   let connectionPromptDismissed = false;
-  let connectionBusy = false;
+  let scan = null;
+  let windowsPreview = null;
   let selectedProviderId = '';
   let selectedDashboardProvider = query.get('dashboard') || localStorage.getItem('codelight.dashboard-provider') || 'claude';
   let providerIsNew = false;
@@ -67,7 +68,7 @@
     const released = status?.state === 'released';
     const failed = ['unavailable', 'error'].includes(status?.state);
     elements.connectionBadge.className = `connection-badge ${ready ? 'ready' : failed ? 'error' : 'pending'}`;
-    elements.connectionBadge.querySelector('span').textContent = ready ? `${status?.name || 'JTX-RGB'} 已连接` : released ? '蓝牙已释放' : failed ? '后台不可用' : '等待连接';
+    elements.connectionBadge.querySelector('span').textContent = ready ? `${status?.name || 'JTX-RGB'} 已连接` : released ? (snapshot?.devices?.length ? '蓝牙已释放' : '未绑定设备') : status?.state === 'partial' ? status.name + ' 已连接' : failed ? '后台不可用' : '等待连接';
     elements.connectButton.textContent = ready || released ? '管理蓝牙设备' : '连接蓝牙设备';
   }
 
@@ -77,11 +78,12 @@
   }
 
   function showConnectionModal({ dropped = false, devices = '' } = {}) {
+    if (scan || !elements.settingsModal.hidden) return;
     connectionPromptDismissed = false;
     elements.connectionModalTitle.textContent = dropped ? `${devices || '跑马灯'} 蓝牙已断开` : '连接蓝牙跑马灯';
     elements.connectionModalMessage.textContent = dropped
       ? '请确认跑马灯已开机并在电脑附近，然后重新搜索并连接。连接恢复前不会漏记软件状态。'
-      : '打开跑马灯并保持在电脑附近，然后搜索蓝牙设备并点击连接。';
+      : '搜索附近的灯，看到目标灯闪三次蓝光后再确认绑定。';
     elements.connectionDeviceList.replaceChildren();
     elements.connectionNow.textContent = '搜索蓝牙设备';
     elements.connectionNow.disabled = false;
@@ -90,6 +92,7 @@
   }
 
   function hideConnectionModal(dismissed = false) {
+    if (scan?.location === 'modal') stopSearch();
     elements.connectionModal.hidden = true;
     connectionPromptDismissed = dismissed;
   }
@@ -98,16 +101,16 @@
     if (screenshotMode) return;
     const enabled = (next?.devices || []).filter((device) => device.enabled !== false);
     if (!enabled.length) {
+      if (!connectionInitialized && !next.devices?.length) showConnectionModal();
       connectionInitialized = true;
       connectionWasReady = false;
-      hideConnectionModal(false);
       return;
     }
     const ready = snapshotConnected(next);
     if (ready) {
       connectionWasReady = true;
       connectionPromptDismissed = false;
-      hideConnectionModal(false);
+      if (!scan) hideConnectionModal(false);
     } else if (connectionInitialized && connectionWasReady) {
       connectionWasReady = false;
       showConnectionModal({ dropped: true });
@@ -161,7 +164,7 @@
     if (!enabled.length) {
       const empty = document.createElement('div');
       empty.className = 'device-manager-empty';
-      empty.textContent = '尚未添加实体灯';
+      empty.textContent = devices.length ? '蓝牙已释放，可在设备管理中重新连接' : '尚未添加实体灯';
       elements.lampFleet.replaceChildren(empty);
       renderLight('off');
       return;
@@ -448,7 +451,7 @@
     if (!devices.length) {
       const empty = document.createElement('div');
       empty.className = 'device-manager-empty';
-      empty.textContent = '尚未绑定跑马灯，点击“扫描新设备”开始。';
+      empty.textContent = '尚未绑定跑马灯，点击“搜索蓝牙设备”开始。';
       elements.deviceManagerList.replaceChildren(empty);
       return;
     }
@@ -460,11 +463,12 @@
       const dot = document.createElement('i');
       const copy = document.createElement('span');
       const name = document.createElement('strong');
-      name.textContent = `${device.name} · ${device.status === 'ready' ? '已连接' : device.enabled === false ? '已释放' : '未连接'}`;
+      name.textContent = `${device.name} · ${device.status === 'ready' ? '已连接' : device.enabled === false ? '已释放' : '离线'}`;
       const id = document.createElement('small');
-      id.textContent = device.enabled === false
-        ? '跨电脑接管：长按 POWER 2 秒关机，再长按 2 秒开机'
-        : device.id;
+      id.textContent = device.hardwareId ? '硬件尾号 ' + device.hardwareId.slice(-4) : '系统编号 ' + device.id.slice(0, 8);
+      const seen = scan?.seen?.get(device.id);
+      if (seen) id.textContent += ' · ' + new Date(seen).toLocaleTimeString() + ' 发现';
+      id.title = [device.hardwareId, device.id].filter(Boolean).join(' · ');
       copy.append(name, id);
       identity.append(dot, copy);
       const route = document.createElement('div');
@@ -487,9 +491,19 @@
       const test = document.createElement('button');
       test.type = 'button';
       test.className = 'secondary-button compact';
-      test.textContent = '测试';
-      test.disabled = device.enabled === false;
-      test.addEventListener('click', () => window.agentLight.testDevice(device.id, 'green').then(() => toast(`${device.name} 测试已发送`)).catch((error) => toast(error.message, true)));
+      test.textContent = '识别灯';
+      test.disabled = device.status !== 'ready';
+      if (seen && device.enabled && device.status !== 'ready') {
+        test.disabled = false;
+        test.textContent = '重连并识别';
+      }
+      test.addEventListener('click', async () => {
+        try {
+          toast('这盏灯将闪三次蓝光');
+          if (snapshot.platform === 'win32') await bleControllers.get(device.id).identify();
+          else await window.agentLight.identifyDevice(device.id);
+        } catch (error) { toast(error.message, true); }
+      });
       const release = document.createElement('button');
       release.type = 'button';
       release.className = device.enabled === false ? 'primary-button compact' : 'secondary-button compact';
@@ -498,7 +512,7 @@
         try {
           if (device.enabled === false) {
             await window.agentLight.saveDevice({ ...device, enabled: true });
-            toast(`${device.name} 正在重新连接 Mac`);
+            toast(`${device.name} 正在重新连接`);
           } else {
             await window.agentLight.releaseDevice(device.id);
             bleControllers.get(device.id)?.close();
@@ -512,7 +526,7 @@
       remove.type = 'button';
       remove.className = 'danger-button';
       remove.textContent = '删除记录';
-      remove.disabled = devices.length <= 1;
+      remove.title = '仅删除这盏灯的本地绑定';
       remove.addEventListener('click', async () => {
         try { await window.agentLight.removeDevice(device.id); await refresh(); }
         catch (error) { toast(error.message, true); }
@@ -531,7 +545,7 @@
     elements.notificationAttention.checked = snapshot.settings?.notifications?.attention !== false;
     elements.notificationError.checked = snapshot.settings?.notifications?.error !== false;
     renderProviderList();
-    renderDeviceManager();
+    if (!elements.deviceManagerList.contains(document.activeElement) || document.activeElement.tagName !== 'SELECT') renderDeviceManager();
     renderFullEvents();
   }
 
@@ -542,6 +556,7 @@
   }
 
   function closeSettings() {
+    if (scan?.location === 'settings') stopSearch();
     elements.settingsModal.hidden = true;
   }
 
@@ -774,56 +789,6 @@
     }
   }
 
-  async function waitForConnection(deviceId = '', onProgress = null) {
-    // A first CoreBluetooth connection commonly needs 8-15 seconds: macOS has
-    // to connect, discover FFF0/FFF3 and then wait for this lamp's command
-    // parser. The old 7-second UI timeout reported failure even though the
-    // backend became ready a moment later.
-    const attempts = 40;
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 700));
-      if (attempt % 5 === 4) onProgress?.(attempt + 1, attempts);
-      const next = await window.agentLight.getState();
-      renderSnapshot(next);
-      if (deviceId) {
-        if (next.devices?.find((device) => device.id === deviceId)?.status === 'ready') return true;
-      } else if (snapshotConnected(next)) return true;
-    }
-    return false;
-  }
-
-  async function bindMacDevice(device, { button = null, closeOnSuccess = true } = {}) {
-    const previous = snapshot?.devices?.find((item) => item.id === device.id);
-    elements.connectionModalMessage.textContent = `正在通过蓝牙连接 ${device.name || 'JTX-RGB'}…`;
-    if (button) {
-      button.disabled = true;
-      button.textContent = '连接中…';
-    }
-    try {
-      const claimed = await window.agentLight.claimDevice({
-        id: device.id,
-        name: device.name || 'JTX-RGB',
-        enabled: true,
-        ...(previous?.sources ? { sources: previous.sources } : {}),
-      });
-      if (await waitForConnection(device.id, (attempt, attempts) => {
-        if (button?.isConnected) button.textContent = `连接中 ${Math.ceil((attempts - attempt) * 0.7)}s`;
-      })) {
-        const provider = providerFor(claimed.source);
-        toast(`${device.name || 'JTX-RGB'} 已连接${provider ? `并绑定 ${provider.name}` : ''}`);
-        if (closeOnSuccess) hideConnectionModal(false);
-        return true;
-      }
-      elements.connectionModalMessage.textContent = '设备已保存，但 28 秒内没有连上。请确认灯已开机、未被手机 Colorful Lights 占用，然后重试。';
-      return false;
-    } finally {
-      if (button?.isConnected) {
-        button.disabled = false;
-        button.textContent = device.configured ? '重新连接' : '连接';
-      }
-    }
-  }
-
   function bluetoothSignal(rssi) {
     const value = Number(rssi);
     if (!Number.isFinite(value) || value === 0) return '蓝牙设备';
@@ -874,13 +839,13 @@
       const name = document.createElement('strong');
       name.textContent = device.name || 'JTX-RGB';
       const id = document.createElement('small');
-      id.textContent = `蓝牙 ID · ${String(device.id).slice(-8)}${configured ? ` · ${configured.name}` : ''}`;
+      id.textContent = `系统编号 · ${String(device.id).slice(-8)} · ${new Date(device.lastSeen).toLocaleTimeString()} 发现${configured ? ` · ${configured.name}` : ''}`;
       copy.append(name, id);
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'primary-button compact';
       const alreadyConnected = configured?.status === 'ready';
-      button.textContent = alreadyConnected ? '已连接' : configured ? '重新连接' : '连接';
+      button.textContent = alreadyConnected ? '已连接' : configured ? '识别并恢复' : '识别并添加';
       button.disabled = alreadyConnected;
       button.addEventListener('click', async () => {
         button.disabled = true;
@@ -900,69 +865,146 @@
     });
     target.replaceChildren(...rows);
     if (windowsBluetoothTarget === 'modal') {
-      elements.connectionModalMessage.textContent = `发现 ${devices.length} 个兼容跑马灯，请点击对应设备右侧的“连接”。`;
+      elements.connectionModalMessage.textContent = `发现 ${devices.length} 个兼容跑马灯，请识别目标灯后确认。`;
     }
   }
 
-  function renderDiscoveredDevices(devices) {
-    elements.connectionDeviceList.replaceChildren(...devices.map((device) => {
-      const row = document.createElement('div');
-      row.className = 'connection-device-item';
-      const copy = document.createElement('span');
-      const name = document.createElement('strong');
-      name.textContent = device.name || 'JTX-RGB';
-      const id = document.createElement('small');
-      id.textContent = `${bluetoothSignal(device.rssi)} · ${String(device.id).slice(-8)}${device.configuredName ? ` · ${device.configuredName}` : ''}`;
-      copy.append(name, id);
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'primary-button compact';
-      button.textContent = device.configured && device.configuredEnabled ? '已绑定' : device.configured ? '重新连接' : '连接';
-      button.disabled = device.configured && device.configuredEnabled;
-      button.addEventListener('click', () => bindMacDevice(device, { button }).catch((error) => {
-        elements.connectionModalMessage.textContent = `连接失败：${error.message}`;
-      }));
-      row.append(copy, button);
-      return row;
-    }));
-  }
-
-  async function connect() {
-    if (connectionBusy) return;
-    connectionBusy = true;
-    elements.connectionNow.disabled = true;
+  function stopSearch() {
+    const old = scan;
+    scan = null;
+    if (!old) return;
+    clearTimeout(old.timer);
+    old.target.replaceChildren();
+    if (old.location === 'settings') renderDeviceManager();
+    old.button.disabled = false;
+    old.button.textContent = '重新搜索';
     if (snapshot?.platform === 'win32') {
-      try {
-        windowsBluetoothTarget = 'modal';
-        windowsBluetoothSelecting = true;
-        elements.connectionModalMessage.textContent = '正在搜索附近的 JTX-RGB，请在下方列表中选择。';
-        renderScanProgress(elements.connectionDeviceList, '正在搜索 Windows 蓝牙设备…');
-        await connectWindowsDevice();
-      } catch (error) {
-        elements.connectionModalMessage.textContent = `蓝牙连接失败：${windowsBluetoothError(error)}`;
-      } finally {
-        windowsBluetoothSelecting = false;
+      windowsBluetoothSelecting = false;
+      window.agentLight.cancelBluetoothSelection().catch(() => {});
+      const id = windowsPreview?.descriptor()?.id;
+      windowsPreview?.close();
+      if (id) window.agentLight.reportBleStatus({ id, state: 'disconnected' });
+      windowsPreview = null;
+    } else window.agentLight.cancelScan().catch(() => {});
+  }
+
+  function renderNearby(run, result) {
+    if (scan !== run || run.busy) return;
+    const remaining = Math.max(0, 30 - Math.floor((Date.now() - result.started) / 1000));
+    run.button.textContent = result.running ? '停止搜索' : '重新搜索';
+    run.running = result.running;
+    run.label.textContent = result.error || (result.running
+      ? '正在搜索 · ' + remaining + ' 秒 · 已发现 ' + result.devices.length + ' 盏'
+      : result.devices.length ? '本轮发现 ' + result.devices.length + ' 盏' : '本轮没有发现附近的灯。请检查供电和其他设备占用。');
+    const ids = new Set();
+    run.seen = new Map();
+    for (const device of result.devices) {
+      if (run.location === 'settings' && device.configuredId === device.id && !device.conflict) {
+        run.seen.set(device.id, device.lastSeen);
+        continue; // Already shown in the saved list. Do not draw a second card.
       }
-    } else {
-      try {
-        elements.connectionModalMessage.textContent = '正在搜索附近的蓝牙跑马灯，请稍候…';
-        renderScanProgress(elements.connectionDeviceList);
-        const devices = await window.agentLight.scanDevices();
-        if (!devices.length) {
-          elements.connectionModalMessage.textContent = '没有发现 JTX-RGB。请打开灯、关闭手机 Colorful Lights 的连接后重试。';
-          elements.connectionDeviceList.replaceChildren();
-        } else {
-          elements.connectionModalMessage.textContent = `发现 ${devices.length} 个蓝牙设备，请点击对应设备右侧的“连接”。`;
-          renderDiscoveredDevices(devices);
-        }
-      } catch (error) {
-        elements.connectionModalMessage.textContent = `扫描失败：${error.message}`;
+      ids.add(device.id);
+      let row = run.rows.get(device.id);
+      if (!row) {
+        row = document.createElement('div');
+        row.className = run.location === 'settings' ? 'scan-result' : 'connection-device-item';
+        const copy = document.createElement('span');
+        copy.append(document.createElement('strong'), document.createElement('small'));
+        const button = document.createElement('button');
+        button.className = 'primary-button compact';
+        button.onclick = () => identifyNearby(run, row.current);
+        row.append(copy, button);
+        run.rows.set(device.id, row);
+        run.target.append(row);
+      }
+      row.current = device;
+      const known = snapshot.devices.find(d => d.id === device.configuredId);
+      const same = known?.id === device.id;
+      const age = Math.max(0, Math.floor((Date.now() - device.lastSeen) / 1000));
+      const code = device.hardwareId ? '硬件 ' + device.hardwareId.slice(-4) : '系统 ' + device.id.slice(0, 4);
+      row.title = [device.hardwareId, device.id].filter(Boolean).join(' · ');
+      row.querySelector('strong').textContent = (known?.name || '附近的 JTX-RGB') + ' · ' + code;
+      row.querySelector('small').textContent = [same && known.status === 'ready' ? '已连接' : known ? '已有记录' : '未绑定',
+        bluetoothSignal(device.rssi), age ? age + ' 秒前发现' : '刚刚发现'].join(' · ');
+      const button = row.querySelector('button');
+      button.disabled = Boolean(device.conflict || !device.connectable);
+      button.textContent = device.conflict ? '编号冲突' : !device.connectable ? '暂不可连'
+        : same && known.enabled ? (known.status === 'ready' ? '识别灯' : '重连并识别') : known ? '识别并恢复' : '识别并添加';
+    }
+    for (const [id, row] of run.rows) if (!ids.has(id)) { row.remove(); run.rows.delete(id); }
+  }
+
+  async function pollNearby(run, result) {
+    if (scan !== run) return;
+    try {
+      const next = result || await window.agentLight.scanResults();
+      if (scan !== run) return;
+      renderNearby(run, next);
+      clearTimeout(run.timer);
+      if (next.running || next.devices.length || run.busy) run.timer = setTimeout(() => pollNearby(run), 750);
+    } catch (error) {
+      if (scan === run) { run.label.textContent = error.message; run.running = false; run.button.textContent = '重新搜索'; }
+    }
+  }
+
+  async function identifyNearby(run, device) {
+    if (scan !== run || run.busy) return;
+    run.busy = true;
+    run.button.textContent = '取消识别';
+    run.label.textContent = '正在连接 ' + (device.hardwareId?.slice(-4) || device.id.slice(0, 4)) + '，连接可能需要约一分钟。请留意三次蓝光…';
+    for (const row of run.rows.values()) row.querySelector('button').disabled = true;
+    try {
+      const result = await window.agentLight.claimDevice({ id: device.id });
+      if (scan !== run) return;
+      if (result.cancelled) return toast('已取消，未添加设备');
+      toast(result.identified ? '识别完成' : result.device.name + ' 已绑定 · ' + (providerFor(result.source)?.name || '全部工具'));
+      await refresh();
+      if (run.location === 'modal' && snapshotConnected()) hideConnectionModal();
+    } catch (error) {
+      if (scan === run) toast(error.message, true);
+    } finally {
+      run.busy = false;
+      if (scan === run) { clearTimeout(run.timer); pollNearby(run); }
+    }
+  }
+
+  async function search(location) {
+    if (scan) {
+      const stop = scan.location === location && (scan.running || scan.busy);
+      stopSearch();
+      if (stop) return;
+    }
+    const modal = location === 'modal';
+    const target = modal ? elements.connectionDeviceList : elements.deviceScanResults;
+    const button = modal ? elements.connectionNow : elements.scanDevices;
+    const label = document.createElement('div');
+    label.className = 'scan-summary';
+    const run = scan = { location, target, button, label, rows: new Map(), running: true };
+    target.replaceChildren(label);
+    label.textContent = '正在搜索附近的蓝牙跑马灯…';
+    button.textContent = '停止搜索';
+    try {
+      if (snapshot.platform === 'win32') {
+        windowsBluetoothTarget = location;
+        windowsBluetoothSelecting = true;
+        await connectWindowsDevice(run);
+      } else await pollNearby(run, await window.agentLight.scanDevices());
+    } catch (error) {
+      if (scan === run) {
+        run.running = false;
+        button.textContent = '重新搜索';
+        target.textContent = snapshot.platform === 'win32' ? windowsBluetoothError(error) : error.message;
+      }
+    } finally {
+      if (scan === run && snapshot.platform === 'win32') {
+        windowsBluetoothSelecting = false;
+        run.running = false;
+        button.textContent = '重新搜索';
       }
     }
-    connectionBusy = false;
-    elements.connectionNow.disabled = false;
-    elements.connectionNow.textContent = '重新搜索';
   }
+
+  function connect() { return search('modal'); }
 
   function createWindowsController(deviceId = '') {
     const controller = new window.JTXBleController({
@@ -978,34 +1020,44 @@
     return controller;
   }
 
-  async function connectWindowsDevice() {
-    const unready = (snapshot?.devices || []).find((device) => device.status !== 'ready');
-    let controller = unready ? bleControllers.get(unready.id) : null;
-    if (!controller) controller = createWindowsController(unready?.id || '');
-    await controller.connect(true, true);
-    const descriptor = controller.descriptor();
-    if (!descriptor?.id) throw new Error('系统未返回蓝牙设备 ID');
-    const previous = snapshot?.devices?.find((device) => device.id === descriptor.id);
-    const claimed = await window.agentLight.claimDevice({
-      id: descriptor.id,
-      name: descriptor.name,
-      enabled: true,
-      ...((previous?.sources || unready?.sources) ? { sources: previous?.sources || unready?.sources } : {}),
-    });
-    if (unready?.id && unready.id !== descriptor.id) bleControllers.delete(unready.id);
-    bleControllers.set(descriptor.id, controller);
-    if (!windowsAdaptersInstalled) {
-      const result = await window.agentLight.installHooks();
-      windowsAdaptersInstalled = result?.ok !== false;
-      if (result?.ok === false) toast(result.message, true);
+  async function connectWindowsDevice(run) {
+    const controller = windowsPreview = createWindowsController();
+    try {
+      await controller.connect(true, true);
+      const device = controller.descriptor();
+      if (scan !== run || !device?.id) throw new Error('已取消连接');
+      const old = bleControllers.get(device.id);
+      run.target.textContent = '正在识别，请留意三次蓝光…';
+      run.button.textContent = '取消识别';
+      for (;;) {
+        await controller.identify();
+        if (scan !== run || !controller.ready) throw new Error('连接已中断');
+        const answer = await window.agentLight.confirmWindowsDevice(device.id);
+        if (answer === 'repeat') continue;
+        if (answer !== 'yes' || scan !== run) { run.target.textContent = '已取消，未添加设备'; return; }
+        break;
+      }
+      if (!controller.ready) throw new Error('连接已中断');
+      const claimed = await window.agentLight.claimDevice(device);
+      if (scan !== run) return;
+      old?.close(false);
+      bleControllers.set(device.id, controller);
+      windowsPreview = null;
+      run.target.textContent = claimed.device.name + ' 已连接';
+      if (!windowsAdaptersInstalled) {
+        const result = await window.agentLight.installHooks();
+        windowsAdaptersInstalled = result?.ok !== false;
+      }
+      await refresh();
+      if (snapshotConnected() && run.location === 'modal') hideConnectionModal(false);
+    } finally {
+      if (windowsPreview === controller) {
+        const id = controller.descriptor()?.id;
+        controller.close();
+        windowsPreview = null;
+        if (id) window.agentLight.reportBleStatus({ id, state: 'disconnected' });
+      }
     }
-    await refresh();
-    const provider = providerFor(claimed.source);
-    if (claimed.created) {
-      const reason = claimed.matchedBy === 'installed-tool' ? '检测到本机软件' : '按灯具连接顺序';
-      toast(`${descriptor.name} 已自动绑定 ${provider?.name || claimed.source} · ${reason}`);
-    }
-    if (snapshotConnected()) hideConnectionModal(false);
   }
 
   function syncWindowsBleControllers(next = snapshot) {
@@ -1015,7 +1067,7 @@
       if (!wanted.has(id)) { controller.close(); bleControllers.delete(id); }
     }
     for (const device of (next.devices || []).filter((item) => item.enabled !== false)) {
-      if (bleControllers.has(device.id)) continue;
+      if (bleControllers.has(device.id) || windowsPreview?.descriptor()?.id === device.id) continue;
       const controller = createWindowsController(device.id);
       bleControllers.set(device.id, controller);
       controller.restore(device.id).catch(() => {});
@@ -1051,36 +1103,10 @@
     return (snapshot?.providers || []).map(({ iconUrl: _iconUrl, ...provider }) => provider);
   }
 
-  function renderDeviceScanResults(devices) {
-    elements.deviceScanResults.replaceChildren(...devices.map((device) => {
-      const row = document.createElement('div');
-      row.className = 'scan-result';
-      const copy = document.createElement('span');
-      const name = document.createElement('strong');
-      name.textContent = device.name || 'JTX-RGB';
-      const id = document.createElement('small');
-      id.textContent = `${bluetoothSignal(device.rssi)} · ${String(device.id).slice(-8)}${device.configuredName ? ` · ${device.configuredName}` : ''}`;
-      copy.append(name, id);
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'primary-button compact';
-      button.textContent = device.configured && device.configuredEnabled ? '已绑定' : device.configured ? '重新连接' : '连接';
-      button.disabled = device.configured && device.configuredEnabled;
-      button.addEventListener('click', async () => {
-        try {
-          const connected = await bindMacDevice(device, { button, closeOnSuccess: false });
-          if (!connected) toast('设备已保存，蓝牙仍在重连', true);
-          await refresh();
-        } catch (error) { toast(error.message, true); }
-      });
-      row.append(copy, button);
-      return row;
-    }));
-  }
-
   document.querySelectorAll('.settings-tab').forEach((button) => {
     button.addEventListener('click', () => {
       document.querySelectorAll('.settings-tab').forEach((item) => item.classList.toggle('active', item === button));
+      if (scan?.location === 'settings' && button.dataset.settingsTab !== 'devices') stopSearch();
       document.querySelectorAll('.settings-page').forEach((page) => {
         const active = page.dataset.settingsPage === button.dataset.settingsTab;
         page.hidden = !active;
@@ -1174,28 +1200,7 @@
     const id = providerIsNew ? elements.providerId.value.trim() : selectedProviderId;
     if (id) window.agentLight.testNotification(id);
   });
-  elements.scanDevices.addEventListener('click', async () => {
-    elements.scanDevices.disabled = true;
-    elements.scanDevices.textContent = '正在搜索…';
-    renderScanProgress(elements.deviceScanResults);
-    try {
-      if (snapshot?.platform === 'win32') {
-        windowsBluetoothTarget = 'settings';
-        windowsBluetoothSelecting = true;
-        await connectWindowsDevice();
-        elements.deviceScanResults.textContent = '蓝牙设备已连接。';
-      } else {
-        const devices = await window.agentLight.scanDevices();
-        if (!devices.length) elements.deviceScanResults.textContent = '没有发现 JTX-RGB，请确认设备已开机且没有被手机占用。';
-        else renderDeviceScanResults(devices);
-      }
-    } catch (error) { toast(snapshot?.platform === 'win32' ? windowsBluetoothError(error) : error.message, true); }
-    finally {
-      windowsBluetoothSelecting = false;
-      elements.scanDevices.disabled = false;
-      elements.scanDevices.textContent = '重新搜索';
-    }
-  });
+  elements.scanDevices.addEventListener('click', () => search('settings'));
   elements.refreshFullEvents.addEventListener('click', refresh);
 
   document.querySelectorAll('.status-card').forEach((button) => {
@@ -1205,17 +1210,11 @@
     });
   });
   elements.connectButton.addEventListener('click', () => {
-    if (snapshotConnected(snapshot) || snapshot?.ble?.state === 'released') {
-      openSettings('devices');
-      return;
-    }
-    showConnectionModal();
-    connect();
+    openSettings('devices');
   });
   elements.autoRouteButton.addEventListener('click', autoRouteDevices);
   elements.connectionNow.addEventListener('click', connect);
   elements.connectionLater.addEventListener('click', () => {
-    if (snapshot?.platform === 'win32' && windowsBluetoothSelecting) window.agentLight.cancelBluetoothSelection().catch(() => {});
     hideConnectionModal(true);
   });
   elements.offButton.addEventListener('click', () => command('clear-all', '灯光已熄灭').catch(() => {}));
@@ -1265,7 +1264,7 @@
     else if (event.key === 'Escape' && !elements.connectionModal.hidden) hideConnectionModal(true);
     else if (event.key === 'Escape') elements.offButton.click();
   });
-  window.addEventListener('beforeunload', () => { for (const controller of bleControllers.values()) controller.close(); });
+  window.addEventListener('beforeunload', () => { stopSearch(); for (const controller of bleControllers.values()) controller.close(); });
   window.agentLight.onSnapshot(renderSnapshot);
   window.agentLight.onConnectionRequired((event) => showConnectionModal(event));
 

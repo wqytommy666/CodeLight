@@ -99,3 +99,17 @@ test('Windows GATT connection retries transient failures before reporting ready'
   assert.equal(statuses.at(-1).state, 'ready');
   controller.close();
 });
+
+test('Windows identification flashes blue three times and restores idle without a task event', async () => {
+  const Controller = loadController({});
+  const controller = new Controller();
+  controller.ready = true;
+  const frames = [];
+  controller.write = async frame => { frames.push(Array.from(frame)); return true; };
+  await controller.identify();
+  assert.equal(frames.filter(f => f[1] === 5 && f[3] === 3).length, 3);
+  assert.ok(frames.some(f => f[1] === 4 && f[4] === 240));
+  assert.equal(controller.desiredState, 'off');
+  assert.deepEqual(frames.at(-2), [188, 1, 1, 0, 85]);
+  controller.close();
+});

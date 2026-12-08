@@ -13,7 +13,9 @@ const { normalizeCodexQuota } = require('../shared/codex-usage');
 const { normalizeCodexBarProviderSnapshot, normalizeClaudePlanUsageHistory, normalizeClaudeUsageResponse } = require('../shared/provider-usage');
 const { PROVIDERS, providerById, normalizeProviderId } = require('../shared/providers');
 const { normalizeSettings, normalizeDevice, devicesForSource, effectiveDurationSeconds, nextAvailableProviderId } = require('../shared/settings');
-const { normalizeBluetoothCandidates, prioritizeUnboundCandidates } = require('../shared/bluetooth');
+const { Discovery, MacPairing } = require('./lamp-manager');
+const { deviceId, matchLamp, LampWorkers } = require('../shared/lamps');
+const { normalizeBluetoothCandidates } = require('../shared/bluetooth');
 
 const PORT = 48733;
 const LABEL = 'com.local.agent-status-light';
@@ -37,8 +39,7 @@ const CODEX_QUOTA_TTL = 5 * 60 * 1000;
 const HOOK_EVENT_LOG = path.join(os.homedir(), '.agent-status-light', 'events.jsonl');
 const SETTINGS_PATH = path.join(os.homedir(), '.agent-status-light', 'config.json');
 const windowsRuntimes = new Map();
-const macDaemonProcesses = new Map();
-let macDaemonGeneration = 0;
+let macBackend = null;
 let notificationOffset = 0;
 const notificationDedupe = new Map();
 let connectionGuardInitialized = false;
@@ -47,6 +48,7 @@ let lastConnectionAlertAt = 0;
 const windowsBleStatuses = new Map();
 const deviceConnectionStates = new Map();
 let pendingBluetoothSelection = null;
+let confirmedWindowsId = null;
 
 function publishBluetoothCandidates() {
   if (!pendingBluetoothSelection || !mainWindow || mainWindow.isDestroyed()) return;
@@ -84,7 +86,7 @@ function handleBluetoothDeviceSelection(event, devices, callback) {
     pendingBluetoothSelection.callback = callback;
   }
   for (const device of normalizeBluetoothCandidates(devices)) {
-    pendingBluetoothSelection.devices.set(device.id, device);
+    pendingBluetoothSelection.devices.set(device.id, { ...device, lastSeen: now });
   }
   publishBluetoothCandidates();
 }
@@ -224,7 +226,6 @@ function presentedProviders() {
 
 function legacyDeviceId() {
   try { return fs.readFileSync(path.join(os.homedir(), '.agent-status-light', 'device.id'), 'utf8').trim(); } catch (_) {}
-  try { return fs.readFileSync(path.join(__dirname, '..', '..', 'device.id'), 'utf8').trim(); } catch (_) {}
   return '';
 }
 
@@ -232,19 +233,26 @@ function loadSettings() {
   let input = {};
   try { input = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8')); } catch (_) {}
   const value = normalizeSettings(input, isMac ? legacyDeviceId() : '');
-  value.devices.forEach((device, index) => { device.port = PORT + index; });
+  if (Array.isArray(input.devices) && value.devices.length < input.devices.length) {
+    fs.copyFileSync(SETTINGS_PATH, SETTINGS_PATH + '.before-merge-' + Date.now());
+  }
   return value;
 }
 
 let settings = loadSettings();
 
 function saveSettings(next = settings) {
-  settings = normalizeSettings(next, isMac ? legacyDeviceId() : '');
-  settings.devices.forEach((device, index) => { device.port = PORT + index; });
+  const normalized = normalizeSettings(next);
   fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true });
   const temp = `${SETTINGS_PATH}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`);
+  fs.writeFileSync(temp, `${JSON.stringify(normalized, null, 2)}\n`);
   fs.renameSync(temp, SETTINGS_PATH);
+  settings = normalized;
+  if (isMac) {
+    // Keep the legacy CLI pointer aligned without reintroducing a removed lamp.
+    try { fs.writeFileSync(path.join(path.dirname(SETTINGS_PATH), 'device.id'), (settings.devices[0]?.id || '') + '\n'); }
+    catch (error) { console.warn('Cannot update legacy device pointer', error.message); }
+  }
   syncWindowsRuntimes();
   publishSnapshot();
   return settings;
@@ -468,6 +476,7 @@ function createWindow() {
       }, Number(process.env.AGENT_LIGHT_SCREENSHOT_DELAY || 2500));
     });
   }
+  mainWindow.webContents.on('render-process-gone', () => { discovery.stop(); pairing.cancel(); });
   mainWindow.on('close', (event) => {
     if (!quitting) {
       event.preventDefault();
@@ -536,6 +545,7 @@ function parseDaemonStatus(text) {
   return {
     ok: text.startsWith('OK'),
     displayed: value.displayed || 'off',
+    deviceId: value.device_id,
     ble: value.ble || 'unavailable',
     chargerSilence: value.charger_silence !== 'off',
     active,
@@ -642,6 +652,7 @@ async function currentSnapshot() {
       if (!device.enabled) return { ...device, status: 'released', displayed: 'off', active: [], detail: '蓝牙已释放' };
       try {
         const status = parseDaemonStatus(await daemonCommand('status', 700, device.port));
+        if (status.deviceId !== device.id) throw new Error('灯控端口与设备不符');
         return { ...device, status: status.ble, displayed: status.displayed, active: status.active };
       } catch (error) {
         return { ...device, status: 'unavailable', displayed: 'off', active: [], error: error.message };
@@ -657,9 +668,9 @@ async function currentSnapshot() {
         const enabledDevices = devices.filter((device) => device.enabled);
         const readyCount = enabledDevices.filter((device) => device.status === 'ready').length;
         bleStatus = {
-          state: readyCount > 0 ? 'ready' : primary.status,
+          state: readyCount === enabledDevices.length ? 'ready' : readyCount ? 'partial' : primary.status,
           name: enabledDevices.length > 1 ? `${readyCount}/${enabledDevices.length} 盏灯` : primary.name,
-          detail: readyCount > 0 ? 'CoreBluetooth 已连接' : '正在连接灯具',
+          detail: readyCount === enabledDevices.length ? 'CoreBluetooth 已连接' : '正在连接灯具',
         };
         chargerSilence = backend.chargerSilence;
       }
@@ -973,12 +984,10 @@ function installMacBackend() {
   fs.chmodSync(daemonTarget, 0o755);
   fs.chmodSync(hookTarget, 0o755);
   fs.chmodSync(watchTarget, 0o755);
-  if (!settings.devices.length) throw new Error('请先添加至少一盏 JTX-RGB 跑马灯');
   for (const device of settings.devices) {
     if (!/^[0-9a-f-]{36}$/i.test(device.id)) throw new Error(`设备 ID 格式错误：${device.name}`);
   }
   saveSettings(settings);
-  fs.writeFileSync(path.join(paths.installRoot, 'device.id'), `${settings.devices[0].id}\n`);
   const launchAgents = path.join(os.homedir(), 'Library', 'LaunchAgents');
   const watchPlist = path.join(launchAgents, `${WATCH_LABEL}.plist`);
   fs.mkdirSync(launchAgents, { recursive: true });
@@ -1004,20 +1013,21 @@ function installMacBackend() {
     spawnSync('/bin/launchctl', ['bootout', `${domain}/${label}`], { timeout: 1800 });
     fs.unlinkSync(path.join(launchAgents, file));
   }
+  macBackend = { executable: daemonTarget, logs };
+  syncMacWorkers();
   spawnSync('/bin/launchctl', ['bootout', `${domain}/${WATCH_LABEL}`], { timeout: 1800 });
   const started = spawnSync('/bin/launchctl', ['bootstrap', domain, watchPlist], { timeout: 2500, encoding: 'utf8' });
   if (started.status !== 0 && !String(started.stderr).includes('service already loaded')) {
     throw new Error(String(started.stderr || '无法启动事件监听后台').trim());
   }
   spawnSync('/bin/launchctl', ['kickstart', `${domain}/${WATCH_LABEL}`], { timeout: 1800 });
-  startMacDaemons(daemonTarget, logs);
   return hookTarget;
 }
 
 function stopMacDaemons() {
-  macDaemonGeneration += 1;
-  for (const child of macDaemonProcesses.values()) child.kill('SIGTERM');
-  macDaemonProcesses.clear();
+  discovery.stop();
+  pairing.cancel();
+  workers.sync([]);
 }
 
 function stopMacWatcher() {
@@ -1026,28 +1036,42 @@ function stopMacWatcher() {
   spawnSync('/bin/launchctl', ['bootout', `${domain}/${WATCH_LABEL}`], { timeout: 1800 });
 }
 
-function startMacDaemons(executable, logs) {
-  stopMacDaemons();
-  const generation = macDaemonGeneration;
-  const launch = (device, index) => {
-    if (quitting || generation !== macDaemonGeneration) return;
-    const suffix = device.id.replaceAll('-', '').slice(0, 12).toLowerCase();
-    const stdout = fs.openSync(path.join(logs, index === 0 ? 'daemon.log' : `daemon-${suffix}.log`), 'a');
-    const stderr = fs.openSync(path.join(logs, index === 0 ? 'daemon-error.log' : `daemon-${suffix}-error.log`), 'a');
-    const child = spawn(executable, [device.id, String(device.port)], { stdio: ['ignore', stdout, stderr] });
-    fs.closeSync(stdout);
-    fs.closeSync(stderr);
-    macDaemonProcesses.set(device.id, child);
-    child.once('exit', () => {
-      if (macDaemonProcesses.get(device.id) !== child) return;
-      macDaemonProcesses.delete(device.id);
-      if (!quitting && generation === macDaemonGeneration && settings.devices.some((item) => item.enabled && item.id === device.id)) {
-        setTimeout(() => launch(device, index), 1200).unref?.();
-      }
-    });
-  };
-  settings.devices.filter((device) => device.enabled).forEach(launch);
+const workers = new LampWorkers(device => {
+  const suffix = device.id.replaceAll('-', '').slice(0, 12).toLowerCase();
+  const stem = device.port === PORT ? 'daemon' : 'daemon-' + suffix;
+  const out = fs.openSync(path.join(macBackend.logs, stem + '.log'), 'a');
+  const err = fs.openSync(path.join(macBackend.logs, stem + '-error.log'), 'a');
+  try {
+    return spawn(macBackend.executable, [device.id, String(device.port), ...(device.preview ? ['--preview'] : [])],
+      { stdio: ['ignore', out, err] });
+  } finally { fs.closeSync(out); fs.closeSync(err); }
+});
+
+function syncMacWorkers() {
+  if (!isMac || !macBackend || quitting) return;
+  const wanted = settings.devices.filter(d => d.enabled);
+  if (pairing.active?.preview && !wanted.some(d => d.id === pairing.active.id)) wanted.push(pairing.active);
+  workers.sync(wanted);
 }
+
+const discovery = new Discovery(() => settings.devices, (known, hardwareId) => {
+  saveSettings({ ...settings, devices: settings.devices.map(d => d === known ? { ...d, hardwareId } : d) });
+});
+
+async function confirmLamp(device, known) {
+  const code = device.hardwareId?.slice(-4) || device.id.slice(-8);
+  const result = await dialog.showMessageBox(mainWindow, {
+    type: 'question', title: '确认实体灯', message: '刚才闪了三次蓝光的是你要绑定的灯吗？',
+    detail: (known ? '将恢复「' + known.name + '」并保留原有软件绑定。' : '确认后才会添加这盏灯。') + ' 设备编号 ' + code,
+    buttons: [known ? '确认恢复' : '确认添加', '再闪一次', '取消'], defaultId: 2, cancelId: 2,
+  });
+  return ['yes', 'repeat', 'cancel'][result.response];
+}
+
+const pairing = new MacPairing({
+  devices: () => settings.devices, workers, sync: syncMacWorkers, command: daemonCommand,
+  confirm: confirmLamp, save: claimConnectedDevice,
+});
 
 function addHookGroups(file, source, command) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1076,7 +1100,7 @@ function installHooks() {
   }
   try {
     const existingIntegration = inspectHooks();
-    // Installing adapters also upgrades and restarts the app-owned BLE helpers.
+    // Refresh the bundled helpers without interrupting existing connections.
     const hook = installMacBackend();
     const paths = hookPaths();
     // Claude's local Agent/Cowork can end without the third-party relays
@@ -1216,39 +1240,14 @@ function inspectAdapters() {
   }]));
 }
 
-async function scanMacDevices() {
-  if (!isMac) return [];
-  const primary = settings.devices.find((device) => device.enabled);
-  if (!primary) throw new Error('所有设备均已释放；请先对已知设备点击“重新连接”');
-  await daemonCommand('scan 5', 900, primary.port);
-  await new Promise((resolve) => setTimeout(resolve, 5200));
-  const response = await daemonCommand('devices', 900, primary.port);
-  const encoded = response.match(/devices=([^ ]+)/)?.[1];
-  if (!encoded) throw new Error(response || '没有发现设备');
-  const found = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
-  return prioritizeUnboundCandidates(found, settings.devices);
-}
-
 function upsertDevice(input) {
-  const id = String(input?.id || '').trim();
-  if (!id) throw new Error('缺少设备 ID');
-  if (isMac && !/^[0-9a-f-]{36}$/i.test(id)) throw new Error('macOS 蓝牙设备 ID 格式错误');
-  const existing = settings.devices.findIndex((device) => device.id === id);
-  const previous = existing >= 0 ? settings.devices[existing] : null;
-  const device = normalizeDevice({
-    ...(existing >= 0 ? settings.devices[existing] : {}),
-    id,
-    name: input.name,
-    enabled: input.enabled,
-    sources: input.sources,
-  }, existing >= 0 ? existing : settings.devices.length);
-  const devices = [...settings.devices];
-  if (existing >= 0) devices[existing] = device;
-  else {
-    devices.push(device);
-  }
-  saveSettings({ ...settings, devices });
-  if (isMac && (!previous || previous.enabled !== device.enabled)) installMacBackend();
+  const previous = settings.devices.find(d => d.id === deviceId(input?.id));
+  if (!previous) throw new Error('请先在蓝牙设备页识别并确认添加');
+  if (pairing.active && input.enabled !== undefined && input.enabled !== previous.enabled) throw new Error('请先完成识别');
+  const device = { ...previous, name: input.name ?? previous.name, enabled: input.enabled ?? previous.enabled,
+    sources: input.sources ?? previous.sources };
+  saveSettings({ ...settings, devices: settings.devices.map(d => d === previous ? device : d) });
+  syncMacWorkers();
   return settings;
 }
 
@@ -1264,46 +1263,38 @@ function detectedPreferredProviders() {
 }
 
 function claimConnectedDevice(input) {
-  const id = String(input?.id || '').trim();
+  const id = deviceId(input?.id);
   if (!id) throw new Error('缺少设备 ID');
-  const previous = settings.devices.find((device) => device.id === id);
-  const detected = detectedPreferredProviders();
-  const source = previous?.sources?.[0] || nextAvailableProviderId(settings, detected);
-  upsertDevice({
-    ...input,
-    enabled: true,
-    sources: previous?.sources?.length ? previous.sources : [source],
-  });
-  const device = settings.devices.find((item) => item.id === id);
-  return {
-    settings,
-    device,
-    source: device?.sources?.[0] || source,
-    created: !previous,
-    matchedBy: detected.includes(source) ? 'installed-tool' : 'provider-order',
-  };
+  const previous = matchLamp(settings.devices, input);
+  const source = previous?.sources?.[0] || nextAvailableProviderId(settings, detectedPreferredProviders());
+  const record = normalizeDevice({
+    ...previous, id, enabled: true, hardwareId: input.hardwareId || previous?.hardwareId,
+    port: input.port ?? previous?.port, sources: previous?.sources || [source],
+  }, settings.devices.length);
+  const devices = previous ? settings.devices.map(d => d === previous ? record : d) : [...settings.devices, record];
+  saveSettings({ ...settings, devices });
+  syncMacWorkers();
+  return { device: settings.devices.find(d => d.id === id), source, created: !previous };
 }
 
 function removeDevice(id) {
-  if (settings.devices.length <= 1) throw new Error('至少保留一盏设备');
+  if (pairing.active) throw new Error('请先完成识别');
   const devices = settings.devices.filter((device) => device.id !== id);
   if (devices.length === settings.devices.length) throw new Error('设备不存在');
   saveSettings({ ...settings, devices });
-  if (isMac) installMacBackend();
+  windowsBleStatuses.delete(id);
+  syncMacWorkers();
   return settings;
 }
 
 async function releaseDevice(id) {
   const existing = settings.devices.find((device) => device.id === id);
   if (!existing) throw new Error('设备不存在');
-  if (isMac && existing.enabled) {
-    try { await daemonCommand('release', 1200, existing.port); }
-    catch (_) { macDaemonProcesses.get(existing.id)?.kill('SIGTERM'); }
-  }
+  if (pairing.active) throw new Error('请先完成识别');
   const devices = settings.devices.map((device) => device.id === id ? { ...device, enabled: false } : device);
   saveSettings({ ...settings, devices });
   windowsBleStatuses.delete(id);
-  if (isMac) installMacBackend();
+  syncMacWorkers();
   logEvent('system', `${existing.name} 蓝牙已释放`, '跨电脑接管前请长按 POWER 约 2 秒关机，再长按约 2 秒开机');
   dialog.showMessageBox(mainWindow, {
     type: 'info',
@@ -1324,16 +1315,39 @@ function registerIPC() {
     return { codex: codexQuota, claude: claudeUsage };
   });
   ipcMain.handle('external:open', (_event, url) => shell.openExternal(url));
-  ipcMain.handle('devices:scan', () => scanMacDevices());
+  ipcMain.handle('devices:scan', () => {
+    if (!macBackend) throw new Error('蓝牙后台未启动，请检查安装或重新打开 CodeLight');
+    return discovery.start(macBackend.executable);
+  });
+  ipcMain.handle('devices:results', () => discovery.snapshot());
+  ipcMain.handle('devices:cancel', () => { discovery.stop(); pairing.cancel(); });
+  ipcMain.handle('devices:identify', (_event, id) => {
+    const known = settings.devices.find(d => d.id === id);
+    if (!known?.enabled) throw new Error('设备未启用');
+    return pairing.identify(known, false);
+  });
+  ipcMain.handle('devices:confirm-windows', async (_event, id) => {
+    if (!isWindows || windowsBleStatuses.get(id)?.state !== 'ready') throw new Error('请先连接设备');
+    confirmedWindowsId = null;
+    const answer = await confirmLamp({ id }, settings.devices.find(d => d.id === id));
+    if (answer === 'yes') confirmedWindowsId = id;
+    return answer;
+  });
   ipcMain.handle('bluetooth:select', (_event, id) => {
     const deviceId = String(id || '').trim();
     if (!pendingBluetoothSelection?.devices.has(deviceId)) throw new Error('该蓝牙设备已离开扫描范围，请重新搜索');
     finishBluetoothSelection(deviceId, 'selected');
     return true;
   });
-  ipcMain.handle('bluetooth:cancel', () => finishBluetoothSelection('', 'cancelled'));
+  ipcMain.handle('bluetooth:cancel', () => { confirmedWindowsId = null; return finishBluetoothSelection('', 'cancelled'); });
   ipcMain.handle('devices:save', (_event, device) => upsertDevice(device));
-  ipcMain.handle('devices:claim', (_event, device) => claimConnectedDevice(device));
+  ipcMain.handle('devices:claim', (_event, device) => {
+    if (isMac) return pairing.identify(discovery.snapshot().devices.find(d => d.id === device.id), true);
+    if (!isWindows || confirmedWindowsId !== device.id) throw new Error('请先确认实体灯');
+    confirmedWindowsId = null;
+    if (windowsBleStatuses.get(device.id)?.state !== 'ready') throw new Error('蓝牙连接已断开');
+    return claimConnectedDevice({ id: device.id });
+  });
   ipcMain.handle('devices:remove', (_event, id) => removeDevice(String(id || '')));
   ipcMain.handle('devices:release', (_event, id) => releaseDevice(String(id || '')));
   ipcMain.handle('devices:test', async (_event, { id, color }) => {

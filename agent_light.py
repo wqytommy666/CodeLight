@@ -182,6 +182,8 @@ def routing_targets(source: str) -> list[tuple[int, str]]:
     try:
         data = load_config()
         devices = data.get("devices", []) if isinstance(data, dict) else []
+        if isinstance(data, dict) and data.get("devices") == []:
+            return []
         if not isinstance(devices, list) or not devices:
             return [(PORT, LABEL)]
         wanted = source_id(source)

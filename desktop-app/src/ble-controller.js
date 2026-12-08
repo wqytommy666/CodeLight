@@ -26,6 +26,7 @@
 
   class JTXBleController {
     constructor({ deviceId = '', onStatus = () => {}, onLog = () => {} } = {}) {
+      this.closed = false;
       this.preferredDeviceId = deviceId;
       this.onStatus = onStatus;
       this.onLog = onLog;
@@ -55,7 +56,7 @@
       const devices = await navigator.bluetooth.getDevices();
       const remembered = devices.find((device) => deviceId && device.id === deviceId)
         || devices.find((device) => !deviceId && (device.name || '').toUpperCase().includes('JTX-RGB'));
-      if (!remembered) return false;
+      if (!remembered || this.closed) return false;
       this.device = remembered;
       this.preferredDeviceId = remembered.id;
       return this.connect(false);
@@ -82,6 +83,7 @@
           acceptAllDevices: true,
           optionalServices: [SERVICE_UUID],
         });
+        if (this.closed || this.connectionGeneration !== connectionGeneration) throw new Error('已取消连接');
         this.preferredDeviceId = this.device.id;
       }
       if (!this.device) return false;
@@ -96,8 +98,10 @@
       let lastStage = 'gatt';
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         try {
+          if (this.closed || this.connectionGeneration !== connectionGeneration) throw new Error('已取消连接');
           lastStage = 'gatt';
           const server = await connectingDevice.gatt.connect();
+          if (this.closed) { connectingDevice.gatt.disconnect(); throw new Error('已取消连接'); }
           lastStage = 'service';
           const service = await server.getPrimaryService(SERVICE_UUID);
           lastStage = 'characteristic';
@@ -142,6 +146,7 @@
       // The lamp accepts GATT writes before its command parser is ready, but
       // silently drops them. The observed firmware needs about 1.5 seconds.
       await wait(1500);
+      if (this.closed || this.connectionGeneration !== connectionGeneration || !this.characteristic) throw new Error('蓝牙连接已中断');
       this.ready = true;
       this.status('ready', 'FFF0/FFF3 已连接');
       this.onLog('BLE 已连接', this.device.name || 'JTX-RGB');
@@ -205,7 +210,23 @@
       }
     }
 
-    close() {
+    async identify() {
+      if (!this.ready) throw new Error('请先连接这盏灯');
+      const generation = ++this.generation;
+      this.maintenanceSuspendedUntil = Date.now() + 6000;
+      try {
+        for (const frame of [ZERO_BRIGHTNESS, POWER_ON, STATIC_MODE, colorFrame('blue'),
+          MAX_BRIGHTNESS, ZERO_BRIGHTNESS, MAX_BRIGHTNESS, ZERO_BRIGHTNESS, MAX_BRIGHTNESS, ZERO_BRIGHTNESS]) {
+          if (this.generation !== generation || !await this.write(frame)) throw new Error('识别已中断');
+          await wait(230);
+        }
+      } finally {
+        if (this.generation === generation && this.ready) await this.display(this.desiredState, false);
+      }
+    }
+
+    close(disconnect = true) {
+      this.closed = true;
       clearInterval(this.silenceTimer);
       ++this.generation;
       ++this.connectionGeneration;
@@ -213,7 +234,8 @@
       if (device && this.disconnected) device.removeEventListener('gattserverdisconnected', this.disconnected);
       this.ready = false;
       this.characteristic = null;
-      device?.gatt?.disconnect();
+      this.device = null;
+      if (disconnect) device?.gatt?.disconnect();
     }
 
     descriptor() {

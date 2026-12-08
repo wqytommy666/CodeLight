@@ -95,11 +95,11 @@ npm run check
 npm start
 ```
 
-首次打开时，请允许 **蓝牙** 和 **通知** 权限。进入“设备”页面后可直接扫描附近蓝牙灯并点击连接；Windows 会在 CodeLight 页面内列出兼容 `JTX-RGB` / `jtx-rgb` 设备，不会误选鼠标、耳机等其他蓝牙设备。未连接或意外掉线时，CodeLight 会弹窗提醒。
+首次打开时允许蓝牙和通知权限。在「设置 → 蓝牙灯」搜索附近设备，选择「识别并添加」。目标灯会闪三次蓝光。只有点击确认才会保存，取消或连接失败不会新增绑定。已保存的灯可以单独识别、释放或删除。关闭主窗口会退出应用。
 
-同一盏灯需要从 Mac 切换到 Windows 时，不要只关闭主窗口（主窗口关闭后应用仍在托盘运行）。请在“蓝牙灯”页面点击 **释放蓝牙**：应用会停止该灯的独立 BLE 后台并保留原有名称、编号和 Provider 绑定。然后长按灯背面的 **POWER** 约 2 秒关机，再长按约 2 秒开机；短按只会显示四格电量。设备重新广播后，另一台电脑即可搜索。需要切回时点击 **重新连接**。
+macOS 独立扫描 30 秒，实时显示本轮发现的灯。已保存的同一设备只显示一张卡片。支持识别已知 JTX 广播格式中的完整硬件地址，界面只显示尾号。系统 UUID 变化时，匹配到原硬件的设备会提示恢复原有名称和软件绑定。没有可靠硬件地址时按系统 ID 区分。Windows 使用 Web Bluetooth 授权设备 ID 和闪灯确认。不要仅凭信号强弱判断是哪一盏灯。
 
-macOS 手动搜索会把尚未绑定的新灯排在最前面，已经连接的灯标记为“已绑定”且不可重复点击。首次连接会等待最多 28 秒完成 CoreBluetooth、FFF0/FFF3 服务发现和灯具固件初始化，避免后台已经连上但界面提前报告失败。
+跨电脑使用时，在原电脑点击「释放蓝牙」保留绑定。如果新电脑仍搜不到，请关闭手机控制 App，长按灯背面的 POWER 约 2 秒关机，再长按开机后重新扫描。
 
 对多盏灯执行首页颜色测试时，CodeLight 会先并行下发命令，在亮度为零时提前写入颜色与静态模式，再让所有蓝牙后台按照同一个未来时间戳仅用一条亮度指令同时起亮，避免逐盏点亮形成明显的跑动顺序。
 
@@ -230,7 +230,7 @@ npm run check
 npm start
 ```
 
-On first launch, grant **Bluetooth** and **Notifications** permissions. Open the Devices page to scan for nearby BLE lights and connect directly. CodeLight displays an alert when no device is connected or when an active device disconnects.
+On first launch, grant **Bluetooth** and **Notifications** permissions. Scan for 30 seconds in Devices. Select a lamp, check for three blue flashes and confirm to save. macOS matches supported JTX hardware addresses and falls back to peripheral UUIDs. Windows uses Web Bluetooth device IDs. Cancelling a trial leaves saved bindings unchanged. CodeLight displays an alert when no device is connected or when an active device disconnects.
 
 #### Command-line control on macOS
 

@@ -48,10 +48,48 @@ private struct StatusEntry {
     let expiresAt: Date
 }
 
-private struct DiscoveredDevice: Codable {
-    let id: String
-    let name: String
-    let rssi: Int
+// One process per scan. Never inject remembered peripherals or interrupt a
+// controller's reconnect scan. Emit only lamp advertisements as JSON lines.
+private final class LampScanner: NSObject, CBCentralManagerDelegate {
+    private var central: CBCentralManager!
+    func run() {
+        central = CBCentralManager(delegate: self, queue: .main,
+            options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35) { exit(3) }
+        RunLoop.main.run()
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+                central.stopScan()
+                exit(0)
+            }
+        case .unknown, .resetting: break
+        default:
+            let message = central.state == .unauthorized ? "请在系统设置中允许 CodeLight 使用蓝牙" : "蓝牙不可用，请检查 Mac 蓝牙开关"
+            FileHandle.standardError.write(Data(message.utf8))
+            exit(2)
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+                        advertisementData ad: [String: Any], rssi: NSNumber) {
+        let names = [ad[CBAdvertisementDataLocalNameKey] as? String, peripheral.name].compactMap { $0 }
+        guard let name = names.first(where: {
+            $0.range(of: #"(?i)^JTX[ _-]*RGB(?:$|[ _-])"#, options: .regularExpression) != nil
+        }) else { return }
+        let data = ad[CBAdvertisementDataManufacturerDataKey] as? Data
+        let row: [String: Any] = ["id": peripheral.identifier.uuidString, "name": name,
+            "manufacturer": data?.hexString ?? "", "rssi": rssi,
+            "connectable": ad[CBAdvertisementDataIsConnectable] as? Bool ?? true]
+        if var encoded = try? JSONSerialization.data(withJSONObject: row) {
+            encoded.append(10)
+            FileHandle.standardOutput.write(encoded)
+        }
+    }
 }
 
 private struct PendingWriteAck {
@@ -166,9 +204,9 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
     private var chargingPreviewGeneration: UInt64 = 0
     private var scheduledDemoGeneration: UInt64 = 0
     private var preparedDemoState: LightState?
-    private var manualScanGeneration: UInt64 = 0
-    private var manualScanActive = false
-    private var discoveredDevices: [UUID: DiscoveredDevice] = [:]
+    private var identifying = false
+    private var identifyResult = "idle"
+    private var previewOnly = CommandLine.arguments.contains("--preview")
     private var shuttingDown = false
     private var terminationSource: DispatchSourceSignal?
     private var pendingWriteAcks: [PendingWriteAck] = []
@@ -231,7 +269,10 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
     private func handleCommand(_ rawLine: String) -> String {
         let parts = rawLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard let verb = parts.first?.lowercased() else { return "ERR empty command" }
-        if preparedDemoState != nil && !["ping", "status", "scan", "devices", "demo-at"].contains(verb) {
+        if previewOnly && !["ping", "status", "identify", "adopt", "release"].contains(verb) {
+            return "ERR awaiting confirmation"
+        }
+        if preparedDemoState != nil && !["ping", "status", "demo-at"].contains(verb) {
             scheduledDemoGeneration &+= 1
             preparedDemoState = nil
         }
@@ -244,29 +285,15 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
                 .sorted { $0.value.updatedAt > $1.value.updatedAt }
                 .map { "\($0.key)=\($0.value.state.rawValue)@\(Int($0.value.expiresAt.timeIntervalSince1970))" }
                 .joined(separator: ",")
-            return "OK displayed=\(displayedState.rawValue) ble=\(ready ? "ready" : "connecting") device_id=\(identifier.uuidString) charger_silence=\(chargingSilenceEnabled ? "on" : "off") active=\(active)"
-        case "scan":
-            let seconds = parts.count >= 2 ? min(15, max(2, Double(parts[1]) ?? 6)) : 6
-            guard central.state == .poweredOn else { return "ERR bluetooth unavailable" }
-            manualScanGeneration &+= 1
-            let generation = manualScanGeneration
-            manualScanActive = true
-            discoveredDevices[identifier] = DiscoveredDevice(
-                id: identifier.uuidString,
-                name: peripheral?.name ?? "JTX-RGB",
-                rssi: 0
-            )
-            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-                guard let self, self.manualScanGeneration == generation else { return }
-                self.manualScanActive = false
-                self.central.stopScan()
-            }
-            return "OK scan started=\(Int(seconds))s"
-        case "devices":
-            let values = discoveredDevices.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            guard let data = try? JSONEncoder().encode(values) else { return "ERR unable to encode devices" }
-            return "OK devices=\(data.base64EncodedString())"
+            return "OK displayed=\(displayedState.rawValue) ble=\(ready ? "ready" : "connecting") device_id=\(identifier.uuidString) identify=\(identifyResult) charger_silence=\(chargingSilenceEnabled ? "on" : "off") active=\(active)"
+        case "identify":
+            guard ready, !shuttingDown else { return "ERR lamp not ready" }
+            identify()
+            return "OK identifying"
+        case "adopt":
+            guard ready, identifyResult == "ok", !shuttingDown else { return "ERR identification incomplete" }
+            previewOnly = false
+            return "OK adopted"
         case "release":
             releaseBluetoothAndExit(after: 0.30)
             return "OK bluetooth released"
@@ -349,6 +376,7 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
             refreshDisplay(force: true)
             return "OK demo \(state.rawValue)"
         case "demo-at":
+            if identifying { identifying = false; identifyResult = "failed" }
             guard parts.count >= 4,
                   let state = LightState(rawValue: parts[1]), state != .off,
                   let requestedSeconds = Double(parts[2]),
@@ -425,7 +453,32 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
         animate(next)
     }
 
+    // Identification is a temporary overlay, never a task or notification.
+    private func identify() {
+        animationGeneration &+= 1
+        let generation = animationGeneration
+        identifying = true
+        identifyResult = "pending"
+        maintenanceSuspendedUntil = Date().addingTimeInterval(4)
+        let frames = [zeroBrightnessFrame, powerOnFrame, staticModeFrame, colorFrame(.blue),
+                      maxBrightnessFrame, zeroBrightnessFrame, maxBrightnessFrame,
+                      zeroBrightnessFrame, maxBrightnessFrame, zeroBrightnessFrame]
+        for (i, frame) in frames.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30 * Double(i)) { [weak self] in
+                guard let self, self.animationGeneration == generation, self.ready else { return }
+                self.send(frame)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.6) { [weak self] in
+            guard let self, self.animationGeneration == generation else { return }
+            self.identifying = false
+            self.identifyResult = self.ready && self.identifyResult == "pending" && self.pendingWriteAcks.isEmpty ? "ok" : "failed"
+            self.animate(self.displayedState)
+        }
+    }
+
     private func animate(_ state: LightState) {
+        if identifying { identifying = false; identifyResult = "failed" }
         animationGeneration &+= 1
         let generation = animationGeneration
         log("DISPLAY state=\(state.rawValue) active=\(entries.count)")
@@ -557,7 +610,9 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard self.peripheral === peripheral else { return }
         let pending = pendingWriteAcks.isEmpty ? nil : pendingWriteAcks.removeFirst()
+        if error != nil && identifying { identifyResult = "failed" }
         if let error { log("BLE_WRITE_ERROR \(error.localizedDescription)") }
         else if let pending, pending.trace {
             let latency = Date().timeIntervalSince(pending.queuedAt) * 1000
@@ -590,7 +645,9 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
         // That made a newly added lamp look configured while it could not
         // receive any state frames. Recycle the attempt so nearby lamps get a
         // deterministic reconnect instead of waiting for macOS for hours.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak found] in
+        // Some lamps were first seen 23 seconds into a scan. Keep one pending
+        // request alive through a full advertisement window before recycling.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35) { [weak self, weak found] in
             guard let self, let found,
                   self.connectionGeneration == generation,
                   self.peripheral === found,
@@ -618,30 +675,32 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
         log("BLUETOOTH_STATE \(central.state.rawValue)")
         if central.state == .poweredOn {
             connectKnownPeripheral()
+        } else {
+            connectionGeneration &+= 1
+            animationGeneration &+= 1
+            ready = false
+            identifying = false
+            identifyResult = "idle"
+            pendingWriteAcks.removeAll()
+            peripheral = nil
+            writeCharacteristic = nil
         }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
-        if name.uppercased().contains("JTX-RGB") || peripheral.identifier == identifier {
-            discoveredDevices[peripheral.identifier] = DiscoveredDevice(
-                id: peripheral.identifier.uuidString,
-                name: name.isEmpty ? "JTX-RGB" : name,
-                rssi: RSSI.intValue
-            )
-        }
-        if !manualScanActive, peripheral.identifier == identifier, self.peripheral == nil {
+        if peripheral.identifier == identifier, self.peripheral == nil {
             connect(peripheral)
         }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        connectionGeneration &+= 1
+        guard self.peripheral === peripheral, !shuttingDown else { return }
         log("BLE_CONNECTED")
         peripheral.discoverServices([serviceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard self.peripheral === peripheral else { return }
         connectionGeneration &+= 1
         log("BLE_CONNECT_FAILED \(error?.localizedDescription ?? "unknown")")
         self.peripheral = nil
@@ -650,7 +709,11 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard self.peripheral === peripheral else { return }
         connectionGeneration &+= 1
+        pendingWriteAcks.removeAll()
+        identifying = false
+        identifyResult = "idle"
         log("BLE_DISCONNECTED \(error?.localizedDescription ?? "normal")")
         self.peripheral = nil
         writeCharacteristic = nil
@@ -659,6 +722,7 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard self.peripheral === peripheral, !shuttingDown else { return }
         if let error {
             log("BLE_SERVICE_ERROR \(error.localizedDescription)")
             central.cancelPeripheralConnection(peripheral)
@@ -673,6 +737,7 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard self.peripheral === peripheral, !shuttingDown else { return }
         if let error {
             log("BLE_CHARACTERISTIC_ERROR \(error.localizedDescription)")
             central.cancelPeripheralConnection(peripheral)
@@ -683,10 +748,16 @@ private final class AgentLightDaemon: NSObject, CBCentralManagerDelegate, CBPeri
             central.cancelPeripheralConnection(peripheral)
             return
         }
+        guard characteristic.properties.contains(.write) || characteristic.properties.contains(.writeWithoutResponse) else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
         writeCharacteristic = characteristic
         log("BLE_CONTROL_CHANNEL_READY waiting_for_firmware")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, self.peripheral === peripheral else { return }
+            guard let self, self.connectionGeneration == generation, !self.shuttingDown, self.peripheral === peripheral else { return }
             self.ready = true
             log("BLE_READY")
             self.animate(self.displayedState)
@@ -700,6 +771,7 @@ private func usage() -> Never {
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.first == "--scan" { LampScanner().run(); exit(0) }
 guard let rawIdentifier = arguments.first, let identifier = UUID(uuidString: rawIdentifier) else { usage() }
 let port = arguments.count >= 2 ? UInt16(arguments[1]) ?? defaultPort : defaultPort
 private let daemon = AgentLightDaemon(identifier: identifier, port: port)

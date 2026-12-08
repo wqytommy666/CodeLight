@@ -368,3 +368,19 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* Keep the live scan separate from the persistent device list. */
+.saved-heading { margin: 22px 0 0; font-size: 15px; }
+.saved-heading + .device-manager-list { margin-top: 10px; }
+.scan-summary { color: var(--muted); font-size: 13px; padding: 6px 0; }
+.scan-result small, .connection-device-item small, .device-identity small { font: inherit; font-size: 12px; line-height: 1.5; }
+.scan-result strong, .connection-device-item strong, .device-identity strong { font-size: 14px; }
+.connection-device-list { max-height: min(42vh, 320px); }
+.scan-result button, .connection-device-item button, #scanDevices { flex-shrink: 0; white-space: nowrap; }
+.device-manager-item { grid-template-columns: minmax(130px,1fr) minmax(126px,.8fr) auto; gap: 10px; }
+.device-actions { flex-wrap: wrap; }
+.device-manager-empty { min-height: 80px; }
+@media (max-width: 900px) {
+  .device-manager-item { grid-template-columns: 1fr 1fr; }
+  .device-actions { grid-column: 1 / -1; }
+}
